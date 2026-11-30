@@ -1,0 +1,26 @@
+listen:
+  host: "127.0.0.1"
+  port: 8787
+
+primary_auth:
+  mode: "adc"
+  scopes:
+    - "https://www.googleapis.com/auth/cloud-platform"
+
+audit:
+  path: "audit.jsonl"
+
+profiles:
+  sandbox-gemini:
+    # Generate a real hash via: lcb add-profile sandbox-gemini --config broker.yaml
+    token_sha256: "0000000000000000000000000000000000000000000000000000000000000000"
+    enabled: true
+    mode: "both"
+    target_service_account: "vertex-sandbox@your-gcp-project.iam.gserviceaccount.com"
+    allowed_scopes:
+      - "https://www.googleapis.com/auth/cloud-platform"
+    max_ttl_seconds: 900
+    rate_limit_rpm: 30
+    allowed_vertex_models:
+      - "gemini-2.5-flash"
+      - "gemini-2.5-pro"
