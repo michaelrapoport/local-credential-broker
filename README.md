@@ -1,22 +1,38 @@
-# Local Credential Broker (`local-credential-broker`)
+![local-credential-broker banner](assets/banner.png)
+
+# local-credential-broker
+
+**A local loopback (`127.0.0.1`) Google Cloud credential-vending daemon and auth-injecting Vertex AI / Gemini reverse proxy.**
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 [![Python >= 3.11](https://img.shields.io/badge/Python-%3E%3D3.11-3776AB.svg)](https://www.python.org/)
+[![Sponsor](https://img.shields.io/badge/Sponsor-GitHub%20Sponsors-ea4aaa.svg)](https://github.com/sponsors/michaelrapoport)
 
-A local loopback (`127.0.0.1`) credential-vending daemon and streaming auth-injecting Vertex AI / Gemini reverse proxy. It isolates your primary Google Cloud credential in a single process and issues **short-lived, narrowly scoped access tokens** (via Google Cloud IAM Credentials API `generateAccessToken`) or proxies API requests—so local scripts, AI agents, and sandboxed containers never touch long-lived refresh tokens, service account private keys, or raw API keys.
+`local-credential-broker` keeps your primary Google Cloud credentials inside one isolated local process and hands downstream scripts, containers, and AI coding agents either **short-lived IAM access tokens** or an **auth-injecting streaming proxy**—so untrusted or experimental local tools never touch refresh tokens, service account private keys, or API keys.
 
-## Why This Exists
+---
 
-Giving every local script, MCP server, or sandboxed container direct access to `~/.config/gcloud` or service account keys creates an unbounded blast radius and zero per-tool telemetry. `local-credential-broker` inserts a policy-enforced local broker with short TTLs (`60s–3600s`), per-profile model allowlists, sliding-window rate limits, redacted JSONL audit logs, and an instant kill switch.
+## What Makes It Different
 
-## Features
+- **Least-Privilege Local Blast Radius:** Downstream tools authenticate with revocable local capability tokens stored strictly as SHA-256 digests and verified with `hmac.compare_digest`.
+- **Two Complementary Modes in One Daemon:** Vend short-lived (`60s–3600s`) IAM impersonated access tokens via `POST /v1/tokens`, or proxy Vertex AI / Gemini calls directly with upstream auth headers injected and stripped transparently.
+- **Built-In Policy, SSRF Guard, and Kill Switch:** Enforces scope subsets, Vertex model allowlists, request-size caps, sliding-window RPM limits, strict Google hostname allowlisting, redacted JSONL audit logs, and instant per-profile cache eviction.
 
-- **Mode A — Short-Lived Token Vending (`POST /v1/tokens`):** Mints scoped tokens via Google Cloud IAM `generateAccessToken` with per-key async lock deduplication and a 60s expiry safety margin.
-- **Mode B — Streaming Auth-Injecting Reverse Proxy (`/proxy/vertex/{region}/*`, `/proxy/gemini/*`):** Streams SSE/JSON responses while enforcing model allowlists, request size caps, and strict Google API hostname validation (SSRF defense).
-- **Per-Profile Security:** SHA-256 hashed capability tokens (`hmac.compare_digest`), sliding-window RPM rate limits, and `/v1/admin/kill/{profile}` cache eviction.
-- **Redacted Audit Logging:** Append-only `audit.jsonl` strips `Bearer`, `ya29.`, `AIza`, and `1//` tokens automatically.
+## Key Capabilities
 
-## Installation & Quick Start
+- **Loopback-Only Enforcement:** Refuses startup on non-loopback bind hosts (`127.0.0.1` and `::1` only).
+- **Per-Key Async Lock Cache:** Deduplicates concurrent IAM `generateAccessToken` calls and refreshes 60 seconds ahead of token expiry.
+- **SSE Streaming Reverse Proxy:** Streams Vertex AI and Gemini Developer API responses without buffering whole payloads.
+- **Secret-Redacted Audit Trail:** Appends structured JSONL events while stripping `Bearer`, `ya29.`, `AIza`, and `1//` tokens.
+
+## Tech Stack
+
+- **Backend & Proxy:** Python `>=3.11`, `FastAPI`, `Uvicorn`, `httpx` (async streaming)
+- **CLI & Config:** `Typer`, `Rich`, `Pydantic v2`, `PyYAML`
+- **Google Auth:** `google-auth`, `google-auth-httplib2`, IAM Credentials API (`generateAccessToken`)
+- **Testing:** `pytest`, `pytest-asyncio`, `respx`
+
+## Quick Start
 
 ```bash
 git clone https://github.com/michaelrapoport/local-credential-broker.git
@@ -28,52 +44,23 @@ uv pip install --python .venv/bin/python -e ".[dev]"
 
 *(On Windows PowerShell, use `.venv\Scripts\python.exe` and `.\.venv\Scripts\lcb.exe`.)*
 
-### Configure & Run
+Initialize a `0600` config (or inspect [examples/broker.example.yaml](examples/broker.example.yaml)), register a sandboxed profile, and launch the broker:
 
 ```bash
-# 1. Create starter config (0600 permissions)
 lcb init-config --config broker.yaml
-
-# 2. Add a sandbox profile (prints the capability token once)
-lcb add-profile sandbox-gemini \
-  --config broker.yaml \
+lcb add-profile sandbox-gemini --config broker.yaml \
   --sa vertex-sandbox@my-project.iam.gserviceaccount.com \
-  --max-ttl 900 \
-  --rpm 30 \
-  --model gemini-2.5-flash
-
-# 3. Start the loopback broker
+  --max-ttl 900 --rpm 30 --model gemini-2.5-flash
 lcb serve --config broker.yaml
 ```
 
-See [examples/broker.example.yaml](examples/broker.example.yaml) for a full YAML reference.
+## Operating Modes
 
-### Using the Broker
-
-```bash
-# Mode A: Vend a short-lived token
-curl -s -X POST http://127.0.0.1:8787/v1/tokens \
-  -H "Authorization: Bearer $LCB_CLIENT_TOKEN" \
-  -H "Content-Type: application/json" \
-  -d '{"ttl_seconds": 600}'
-
-# Mode B: Proxy a Vertex AI call without exposing any Google token to the caller
-curl -N -X POST \
-  "http://127.0.0.1:8787/proxy/vertex/us-central1/v1/projects/my-project/locations/us-central1/publishers/google/models/gemini-2.5-flash:streamGenerateContent" \
-  -H "x-broker-token: $LCB_CLIENT_TOKEN" \
-  -H "Content-Type: application/json" \
-  -d '{"contents":[{"role":"user","parts":[{"text":"Hello"}]}]}'
-```
-
-## CLI & HTTP Reference
-
-| CLI Command | Description |
-|---|---|
-| `lcb init-config` | Write a starter `broker.yaml` with `0600` permissions. |
-| `lcb add-profile <name>` | Generate a 32-byte capability token (shown once) and store its SHA-256 hash. |
-| `lcb revoke-profile <name>` | Disable a profile in config. |
-| `lcb status` | Display configured profiles, limits, and active status. |
-| `lcb serve` | Start the FastAPI server strictly on `127.0.0.1` (or `::1`). |
+| Mode | Endpoint | When to Use |
+|---|---|---|
+| **Token Vending (`vend`)** | `POST /v1/tokens` | Tools or SDKs that need a raw short-lived GCP `access_token` (`60s–3600s`) for a target service account |
+| **Auth-Injecting Proxy (`proxy`)** | `ANY /proxy/vertex/{region}/*`, `/proxy/gemini/*` | Sandboxed agents or containers that should never see any Google token at all |
+| **Combined (`both`)** | Both endpoints active | Default profile mode allowing either token vending or proxied Vertex/Gemini streaming |
 
 ## Documentation
 
@@ -83,11 +70,11 @@ curl -N -X POST \
 - [Security Policy](SECURITY.md)
 - [Contributing](CONTRIBUTING.md)
 
-## Support & Donations
+## Support
 
-If you find this project helpful and want to support ongoing open-source work:
+If this project helps secure your local AI and cloud workflows, consider supporting its development:
 
-- **Cash / Card (GitHub Sponsors):** [https://github.com/sponsors/michaelrapoport](https://github.com/sponsors/michaelrapoport)
+- **GitHub Sponsors (Cash / Card):** [https://github.com/sponsors/michaelrapoport](https://github.com/sponsors/michaelrapoport)
 - **Crypto:**
   - **Bitcoin (BTC):** `19ZDZWMcUYhwPaHSft7ghB1cuYctBA4VYS`
   - **Ethereum (ETH):** `0xEa467B363C4169eE5FcF2878afA2a97Bd75CB915`
@@ -97,4 +84,4 @@ If you find this project helpful and want to support ongoing open-source work:
 ## Author & License
 
 - **Author:** **Michael Rapoport** — [michaelrapoport@gmail.com](mailto:michaelrapoport@gmail.com) · [github.com/michaelrapoport](https://github.com/michaelrapoport)
-- **License:** [MIT License](LICENSE) — Copyright (c) 2026 Michael Rapoport
+- **License:** [MIT License](LICENSE)
